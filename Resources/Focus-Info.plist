@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleExecutable</key><string>Focus</string>
+	<key>CFBundleIdentifier</key><string>io.github.crew-12-to-moon.focus</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>Focus</string>
+	<key>CFBundleDisplayName</key><string>Focus</string>
+	<key>CFBundlePackageType</key><string>BNDL</string>
+	<key>CFBundleShortVersionString</key><string>1.0</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>LSMinimumSystemVersion</key><string>11.0</string>
+	<key>NSPrincipalClass</key><string>FocusWidget</string>
+	<key>PKWidgetAuthor</key><string>crew-12-to-moon</string>
+	<key>NSHumanReadableCopyright</key><string>Personal widget for Pock</string>
+</dict>
+</plist>
