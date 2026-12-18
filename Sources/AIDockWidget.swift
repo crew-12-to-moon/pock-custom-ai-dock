@@ -142,17 +142,37 @@ private struct UsageSnapshot {
     var gpt: GPTUsage?
     var todayTokens: Int = 0
     var todayModel: String?
+    /// Why a tap-to-refresh couldn't get fresh numbers (shown briefly; older numbers stay up).
+    var refreshError: String?
 }
 
 private enum UsageFetcher {
 
-    static func fetch() -> UsageSnapshot {
+    /// `force`: the user tapped the gauge. Ask Anthropic right away (still honouring a 429 back-off),
+    /// and fall back to the usual sources if that doesn't work.
+    static func fetch(force: Bool = false) -> UsageSnapshot {
         var s = UsageSnapshot()
         let file = readStatusFile()
         let fileAge = file.map { Date().timeIntervalSince($0.at) } ?? .infinity
-        if let f = file, fileAge < 10 * 60 {
+
+        if force {
+            if Settings.usePlanUsage {
+                fetchPlan(into: &s, force: true)
+                let live = s.planError == nil && !s.stale && (s.fiveHour != nil || s.weekly != nil)
+                if !live { s.refreshError = s.planError ?? "no data" }
+            } else {
+                s.refreshError = "usage check is off"
+            }
+        }
+
+        if force && s.refreshError == nil {
+            // fresh from Anthropic
+        } else if let f = file, fileAge < 10 * 60 {
             // Fresh numbers from Claude Code: no login, Keychain or network needed.
             s.fiveHour = f.five; s.weekly = f.week; s.fiveHourReset = f.reset; s.asOf = f.at
+            s.stale = false; s.planError = nil
+        } else if force && Settings.usePlanUsage {
+            // the forced request already loaded the cached / desktop numbers
         } else if Settings.usePlanUsage { fetchPlan(into: &s) }
         else {
             // No Keychain / network: rely on Claude desktop's own record.
@@ -320,18 +340,26 @@ private enum UsageFetcher {
         if s.fiveHour == nil && s.weekly == nil { desktopFallback(into: &s) }
     }
 
-    private static func fetchPlan(into s: inout UsageSnapshot) {
+    private static func fetchPlan(into s: inout UsageSnapshot, force: Bool = false) {
         let env = ProcessInfo.processInfo.environment
         let now = Date()
 
+        // A second tap within 15 s: the numbers we just got are still current.
+        if force, let c = d.dictionary(forKey: "PlanCache"), let at = c["at"] as? Date, now.timeIntervalSince(at) < 15 {
+            s.fiveHour = c["five"] as? Double; s.weekly = c["week"] as? Double
+            s.fiveHourReset = c["reset"] as? Date; s.asOf = at
+            return
+        }
+
         // Too soon since the last request, or told to back off: show cached numbers.
-        if env["AIDOCK_USAGE_URL"] == nil {
+        // A tap skips the spacing but never a back-off the server asked for.
+        if env["AIDOCK_USAGE_URL"] == nil || force {
             if let until = d.object(forKey: "PlanBackoffUntil") as? Date, until > now {
                 loadFallbacks(into: &s)
                 s.planError = "rate limited \(Int(until.timeIntervalSince(now) / 60) + 1)m"
                 return
             }
-            if let last = d.object(forKey: "PlanLastTry") as? Date, now.timeIntervalSince(last) < minInterval,
+            if !force, let last = d.object(forKey: "PlanLastTry") as? Date, now.timeIntervalSince(last) < minInterval,
                let c = d.dictionary(forKey: "PlanCache"), c["at"] != nil {
                 loadFallbacks(into: &s)
                 s.planError = d.string(forKey: "PlanLastError")
@@ -595,198 +623,6 @@ private enum ModelSwitcher {
             queue.append(contentsOf: children(el))
         }
         return nil
-    }
-}
-
-// MARK: - Reading Claude's own Usage screen (Settings → Usage)
-
-/// Brings up Claude desktop's Settings → Usage page, reads the percentages by their labels
-/// ("Current session", "This week"), and saves them where the widget already looks for plan limits.
-/// What it saw is written to ~/Library/Logs/AIDock-usage-screen.txt so a layout change can be diagnosed.
-private enum ClaudeUsageScreen {
-    struct Reading { var five: Double?; var week: Double?; var fiveReset: Date?; var weekReset: Date? }
-
-    // MARK: Parsing (pure; tested)
-
-    static func percent(_ t: String) -> Double? {
-        guard let re = try? NSRegularExpression(pattern: #"^\s*(\d{1,3}(?:\.\d+)?)\s*%"#),
-              let m = re.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)),
-              let r = Range(m.range(at: 1), in: t) else { return nil }
-        return Double(t[r])
-    }
-
-    /// "Resets at 4:30 AM", "Resets Sunday 3:30 PM", "Resets in 2 hr 14 min"
-    static func parseReset(_ t: String, now: Date = Date()) -> Date? {
-        let l = t.lowercased()
-        let cal = Calendar.current
-        if let re = try? NSRegularExpression(pattern: #"in\s+(?:(\d+)\s*h\w*)?\s*(?:(\d+)\s*m\w*)?"#),
-           let m = re.firstMatch(in: l, range: NSRange(l.startIndex..., in: l)), m.range.length > 3 {
-            func g(_ i: Int) -> Int { Range(m.range(at: i), in: l).flatMap { Int(l[$0]) } ?? 0 }
-            let secs = g(1) * 3600 + g(2) * 60
-            if secs > 0 { return now.addingTimeInterval(TimeInterval(secs)) }
-        }
-        guard let re = try? NSRegularExpression(pattern: #"(\d{1,2}):(\d{2})\s*(am|pm)"#),
-              let m = re.firstMatch(in: l, range: NSRange(l.startIndex..., in: l)),
-              let hr = Range(m.range(at: 1), in: l).flatMap({ Int(l[$0]) }),
-              let mn = Range(m.range(at: 2), in: l).flatMap({ Int(l[$0]) }),
-              let ap = Range(m.range(at: 3), in: l).map({ String(l[$0]) }) else { return nil }
-        var h = hr % 12; if ap == "pm" { h += 12 }
-        var dc = DateComponents(hour: h, minute: mn, second: 0)
-        let days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
-        if let i = days.firstIndex(where: { l.contains($0) }) { dc.weekday = i + 1 }
-        return cal.nextDate(after: now, matching: dc, matchingPolicy: .nextTime)
-    }
-
-    /// `texts` are the labels on screen in reading order.
-    static func parse(_ texts: [String], now: Date = Date()) -> Reading? {
-        var r = Reading(); var section = 0; var got = false
-        for raw in texts {
-            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines), l = t.lowercased()
-            if l == "current session" { section = 1; continue }
-            if l == "this week" || (l.hasPrefix("this week") && l.count <= 12) { section = 2; continue }
-            if l.hasPrefix("resets") {
-                let d = parseReset(t, now: now)
-                if section == 1, r.fiveReset == nil { r.fiveReset = d }
-                if section == 2, r.weekReset == nil { r.weekReset = d }
-                continue
-            }
-            if let p = percent(t) {
-                if section == 1, r.five == nil { r.five = p; got = true }
-                else if section == 2, r.week == nil { r.week = p; got = true }
-            }
-        }
-        return got ? r : nil
-    }
-
-    // MARK: Walking the window
-
-    private static func windows(_ app: AXUIElement) -> [AXUIElement] {
-        var v: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v) == .success else { return [] }
-        return (v as? [AXUIElement]) ?? []
-    }
-
-    /// Every labelled element, document order.
-    private static func walk(_ root: AXUIElement, limit: Int = 8000) -> [(el: AXUIElement, role: String, label: String)] {
-        var out: [(AXUIElement, String, String)] = []; var n = 0
-        func go(_ e: AXUIElement) {
-            guard n < limit else { return }; n += 1
-            let role = ModelSwitcher.string(e, kAXRoleAttribute) ?? ""
-            let label = ModelSwitcher.labelOf(e)
-            if !label.isEmpty { out.append((e, role, label)) }
-            for c in ModelSwitcher.children(e) { go(c) }
-        }
-        go(root)
-        return out
-    }
-
-    private static func allLabels(_ pid: pid_t) -> [(el: AXUIElement, role: String, label: String)] {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        return windows(app).flatMap { walk($0) }
-    }
-
-    private static func click(_ el: AXUIElement) {
-        if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success { return }
-        var pos = CGPoint.zero, size = CGSize.zero, v: CFTypeRef?
-        if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &v) == .success, let a = v { AXValueGetValue(a as! AXValue, .cgPoint, &pos) }
-        if AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &v) == .success, let a = v { AXValueGetValue(a as! AXValue, .cgSize, &size) }
-        guard size.width > 0 else { return }
-        let p = CGPoint(x: pos.x + size.width / 2, y: pos.y + size.height / 2)
-        for t in [CGEventType.leftMouseDown, .leftMouseUp] {
-            CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
-        }
-    }
-
-    private static func key(_ code: CGKeyCode, command: Bool = false) {
-        for down in [true, false] {
-            let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
-            if command { e?.flags = .maskCommand }
-            e?.post(tap: .cghidEventTap)
-        }
-    }
-
-    private static func dump(_ labels: [String], note: String) {
-        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/AIDock-usage-screen.txt")
-        let text = "# \(ISO8601DateFormatter().string(from: Date())) \(note)\n" + labels.prefix(400).joined(separator: "\n") + "\n"
-        try? text.data(using: .utf8)?.write(to: url)
-    }
-
-    // MARK: Sync
-
-    static var statusFileURL: URL {
-        ProcessInfo.processInfo.environment["AIDOCK_TEST_STATUSFILE"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/AIDock/claude-rate-limits.json")
-    }
-
-    private static func save(_ r: Reading) {
-        func w(_ pct: Double?, _ reset: Date?) -> [String: Any]? {
-            guard let pct = pct else { return nil }
-            var d: [String: Any] = ["used_percentage": pct]
-            if let reset = reset { d["resets_at"] = Int(reset.timeIntervalSince1970) }
-            return d
-        }
-        var rl: [String: Any] = [:]
-        if let f = w(r.five, r.fiveReset) { rl["five_hour"] = f }
-        if let k = w(r.week, r.weekReset) { rl["seven_day"] = k }
-        let obj: [String: Any] = ["t": Int(Date().timeIntervalSince1970 * 1000), "source": "usage-screen", "rate_limits": rl]
-        try? FileManager.default.createDirectory(at: statusFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = try? JSONSerialization.data(withJSONObject: obj) { try? data.write(to: statusFileURL, options: .atomic) }
-    }
-
-    /// done(reading, nil) on success, or (nil, short reason).
-    static func sync(done: @escaping (Reading?, String?) -> Void) {
-        func finish(_ r: Reading?, _ err: String?) { DispatchQueue.main.async { done(r, err) } }
-
-        // Test hook: parse a saved list of labels instead of touching the real app.
-        if let path = ProcessInfo.processInfo.environment["AIDOCK_TEST_SCREEN_TEXTS"] {
-            let texts = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: path))) as? [String]) ?? []
-            if let r = parse(texts) { save(r); finish(r, nil) } else { finish(nil, "usage not found") }
-            return
-        }
-        guard ModelSwitcher.trusted else { finish(nil, "no accessibility"); return }
-        let previous = NSWorkspace.shared.frontmostApplication
-
-        AIApp.claude.bringToFront { running in
-            guard let pid = running?.processIdentifier else { finish(nil, "claude not found"); return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                func attempt() -> (Reading?, [String]) {
-                    let labels = allLabels(pid).map { $0.label }
-                    return (parse(labels), labels)
-                }
-                var (reading, labels) = attempt()
-                var opened = false
-                let before = windows(AXUIElementCreateApplication(pid)).count
-
-                if reading == nil {
-                    opened = true
-                    key(43, command: true)                                   // ⌘,  Settings
-                    for _ in 0..<8 {
-                        Thread.sleep(forTimeInterval: 0.6)
-                        if let nav = allLabels(pid).first(where: { $0.label.lowercased() == "usage"
-                            && ["AXButton", "AXRadioButton", "AXTab", "AXLink", "AXRow", "AXCell", "AXMenuItem", "AXStaticText", "AXGroup"].contains($0.role) }) {
-                            click(nav.el)
-                            Thread.sleep(forTimeInterval: 1.2)
-                        }
-                        (reading, labels) = attempt()
-                        if reading != nil { break }
-                    }
-                }
-                dump(labels, note: reading == nil ? "NOT FOUND" : "ok")
-
-                if opened {                                                  // put things back
-                    let app = AXUIElementCreateApplication(pid)
-                    if windows(app).count > before,
-                       let w = ModelSwitcher.attr(app, kAXFocusedWindowAttribute),
-                       let close = ModelSwitcher.attr(w, kAXCloseButtonAttribute) {
-                        AXUIElementPerformAction(close, kAXPressAction as CFString)
-                    } else { key(53) }                                       // esc
-                }
-                DispatchQueue.main.async { previous?.activate() }
-
-                if let r = reading { save(r); finish(r, nil) } else { finish(nil, "usage not found") }
-            }
-        }
     }
 }
 
@@ -1264,7 +1100,7 @@ public final class AIDockWidget: NSObject, PKWidget, NSTouchBarDelegate {
     private var usage = UsageSnapshot()
     private var pickerFor: AIApp?
     private var expanded: Bool { overlay != nil }
-    /// Shown in place of the plan numbers while syncing / after a failed sync ("headline: detail").
+    /// Shown in place of the plan numbers while refreshing / after a failed refresh ("headline: detail").
     private var syncMessage: String?
     private var syncing = false
     private var botTimer: Timer?
@@ -1632,7 +1468,7 @@ public final class AIDockWidget: NSObject, PKWidget, NSTouchBarDelegate {
                 rst = ageText(at)
             } else if let reset = u.fiveHourReset, reset > Date() {
                 let m = Int(reset.timeIntervalSinceNow / 60)
-                rst = String(format: "%d:%02d", m / 60, m % 60)
+                rst = m >= 100 * 60 ? "\(m / 1440)D" : String(format: "%d:%02d", m / 60, m % 60)
             }
             HUD.text(topLabel, at: NSPoint(x: 145, y: rowY[0]), size: 9, color: u.stale ? HUD.amber : HUD.dim)
             HUD.text(rst, at: NSPoint(x: 197 - HUD.width(rst, size: 9), y: rowY[0]), size: 9)
@@ -1641,7 +1477,7 @@ public final class AIDockWidget: NSObject, PKWidget, NSTouchBarDelegate {
             HUD.text(tdy, at: NSPoint(x: 197 - HUD.width(tdy, size: 9), y: rowY[1]), size: 9)
         }
         k.frameColor = HUD.level(worst)
-        return wire(k) { [weak self] in self?.syncClaudeUsage() }
+        return wire(k) { [weak self] in self?.refreshClaudeUsage() }
     }
 
     /// ChatGPT/Codex plan limits from Codex's own logs. Numbers are as of the last time Codex ran.
@@ -1768,26 +1604,29 @@ public final class AIDockWidget: NSObject, PKWidget, NSTouchBarDelegate {
         return k
     }
 
-    /// Tap the Claude gauge: read the numbers off Claude's Usage screen.
-    private func syncClaudeUsage() {
+    /// Tap the Claude gauge: ask for fresh plan usage now.
+    private func refreshClaudeUsage() {
         guard !syncing else { return }
         syncing = true
-        syncMessage = "syncing: claude usage"
+        syncMessage = "refreshing: claude usage"
         rebuild()
-        ClaudeUsageScreen.sync { [weak self] reading, err in
-            guard let self = self else { return }
-            self.syncing = false
-            if reading != nil {
-                self.syncMessage = nil
-                self.usage.planError = nil
-                self.refreshUsage()                  // picks up the file we just saved
-            } else {
-                self.syncMessage = "sync failed: \(err ?? "error")"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
-                    self?.syncMessage = nil; self?.rebuild()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let s = UsageFetcher.fetch(force: true)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.syncing = false
+                self.usage = s
+                if let e = s.refreshError {
+                    self.syncMessage = "refresh failed: \(e)"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                        self?.syncMessage = nil; self?.rebuild()
+                    }
+                } else {
+                    self.syncMessage = nil
                 }
+                self.rebuild()
+                self.updateBlink()
             }
-            self.rebuild()
         }
     }
 
