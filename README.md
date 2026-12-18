@@ -20,7 +20,7 @@ The dock shows only a small robot, so it takes up very little room. Tap it and t
 | Key | What it does |
 |---|---|
 | Claude / ChatGPT icon | Opens the app or brings it to the front (• means it's running) |
-| Claude gauge | 5-hour and weekly plan usage, time until the reset, and today's Claude Code tokens. **Tap to sync** the numbers from Claude's own *Settings → Usage* screen |
+| Claude gauge | 5-hour and weekly plan usage, time until the reset, and today's Claude Code tokens. **Tap to refresh** the numbers right away |
 | ChatGPT gauge | Plan limits read from the Codex app's local logs |
 | MODEL ▾ | Pick a model. The widget clicks through the app's model menu for you |
 | + NEW | Opens a new chat (⌘N) |
@@ -83,7 +83,23 @@ cd pock-custom-ai-dock
 2. Copy `build/AI Dock.pock` and `build/Focus.pock` into `~/Library/Application Support/Pock/Widgets/`.
 3. Open Pock and add **AI Dock** and **Focus** to your Touch Bar in Pock's widget customisation.
 
-**Permissions.** Model switching and the usage sync need Accessibility. macOS asks the first time you use them, or you can add Pock in *System Settings → Privacy & Security → Accessibility*.
+### Live Claude usage from the Claude CLI (recommended)
+
+If you use the [Claude CLI](https://docs.claude.com/en/docs/claude-code) (Claude Code), it can feed the widget the same plan usage shown on Claude's Usage screen, after every reply:
+
+```bash
+cp extras/aidock-statusline.py ~/.claude/
+```
+
+Then add this to `~/.claude/settings.json`:
+
+```json
+"statusLine": { "type": "command", "command": "/usr/bin/python3 ~/.claude/aidock-statusline.py" }
+```
+
+The script saves only the rate limits and prints nothing. If you already have a status line, call the script from yours and pass it the same input.
+
+**Permissions.** Model switching needs Accessibility. macOS asks the first time you use them, or you can add Pock in *System Settings → Privacy & Security → Accessibility*.
 
 To build it yourself you need the Command Line Tools (`xcode-select --install`). The script builds a universal binary (Apple silicon and Intel) and signs it locally (ad-hoc).
 
@@ -121,9 +137,10 @@ defaults write io.github.crew-12-to-moon.focus AutoStart -bool NO
 
 The widgets never send your data anywhere except the one request below.
 
-- **Claude plan usage.** The widget calls Anthropic's usage endpoint with the login token Claude Code keeps in your Keychain. The token is read on your Mac and used for this request only. The endpoint isn't officially documented and is rate limited, so the widget also uses:
-  - **Tap-to-sync**: it opens Claude desktop's *Settings → Usage* screen and reads the numbers off it through Accessibility.
-  - **Claude desktop's own usage history**: a local file it updates whenever you open that Usage screen.
+- **Claude plan usage** comes from, in order:
+  1. **The Claude CLI status line** (see above): live while you use the CLI.
+  2. **Anthropic's usage endpoint**, called with the login token the Claude CLI keeps in your Keychain. The token is read on your Mac and used for this request only. The endpoint isn't officially documented and is rate limited, so the widget spaces requests out and backs off when asked. Tapping the gauge checks right away. The CLI renews the token, so this works best if you run the CLI now and then.
+  3. **Claude desktop's own usage history**: a local file it updates whenever you open its Usage screen.
 
   Numbers older than a few minutes are marked `~` and show an `AGE`.
 - **ChatGPT plan usage** comes from the rate-limit records the Codex app writes to `~/.codex/sessions`, so it's only as fresh as your last Codex session.
@@ -133,7 +150,8 @@ Turn the network request off entirely with `UsePlanUsage -bool NO`.
 
 ## Known limits
 
-- Model switching and tap-to-sync drive the apps' interfaces through Accessibility. If Claude or ChatGPT redesigns its menus or settings, these may stop working until the widget is updated. A failed sync writes what it saw to `~/Library/Logs/AIDock-usage-screen.txt`, which helps when fixing it.
+- Model switching drives the apps' menus through Accessibility. If Claude or ChatGPT redesigns them, it may stop working until the widget is updated.
+- If the gauge says `token expired: run claude CLI`, run `claude` once: only the CLI renews its Keychain login.
 - The Touch Bar panels are shown with Pock's own helper. If you rename `Pock.app`, the widget falls back to a private Touch Bar API.
 
 ## Credits
